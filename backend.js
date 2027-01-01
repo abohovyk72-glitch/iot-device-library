@@ -27,6 +27,8 @@ window.backend = (() => {
     },
     fullLog: () => all(() => sb.from('log').select('*').order('id')),
     save: async (col, id, op, data, ev) => must(await sb.rpc('save_doc', { p_col: col, p_id: id, p_op: op, p_data: data, p_ev: ev })),
+    saveSection: async (dev, sec, title, blocks, base, txt) => must(await sb.rpc('save_section', { p_dev: dev, p_sec: sec, p_title: title, p_blocks: blocks, p_base: base, p_txt: txt })),
+    sectionLog: async (dev, sec) => must(await sb.from('log').select('id,at,by,a').eq('k', 's').eq('dev', dev).eq('key', sec).order('id', { ascending: false }).limit(200)),
     setMember: async (email, role) => must(await sb.rpc('set_member', { p_email: email, p_role: role })),
     importDocs: async docs => must(await sb.rpc('import_docs', { p_docs: docs })),
     // onChange('docs' | 'log' | 'members'); если живой канал не поднялся, страница сама перечитывает данные

@@ -23,12 +23,16 @@ create function pg_temp.yes(v boolean, what text) returns text language plpgsql 
 set role authenticated;
 select pg_temp.login('Edit@test.dev');
 select save_doc('devices','d1','set','{"name":"D1","f":{"use":{"v":"old"}}}','{"txt":"new"}');
-select save_doc('devices','d1','update','{"f":{"power":{"v":"12V","by":"fake@x.y"}}}','{"txt":"p"}');
+select save_section('d1','install','Установка','[{"k":"power","h":"Питание","v":"12V","by":"fake@x.y"}]',null,'p');
 select save_doc('tasks','t1','set','{"title":"T","dev":"d1","by":"fake@x.y"}','{"txt":"t"}');
 select save_doc('tasks','t1','delete',null,'{"txt":"del"}');
-select pg_temp.yes((select data->'f'->'use'->>'v'='old' and data->'f'->'power'->>'by'='edit@test.dev' from docs where id='d1'), 'правка поля не трогает другие, автора ставит сервер');
+select pg_temp.yes((select data->'f'->'use'->>'v'='old' and data->'secs'->'install'->>'by'='edit@test.dev' and not data->'secs'->'install'->'b'->0 ? 'by' from docs where id='d1'), 'секция сохраняется целиком, автора ставит сервер');
 select pg_temp.yes((select count(*)=4 and bool_and(by='edit@test.dev' and dev='d1') from log), 'каждая правка в журнале с email');
 select pg_temp.yes((select b->>'title'='T' from log where k='td'), 'удалённая задача сохранена в журнале');
+select pg_temp.fails_or_raise($$select save_section('d1','install','У','[]',null,'x')$$, 'чужую свежую правку секции нельзя затереть вслепую');
+select save_section('d1','install','Установка','[]',(select data->'secs'->'install'->>'at' from docs where id='d1'),'p2');
+select pg_temp.yes((select count(*)=2 and bool_or(a->'b'->0->>'v'='12V') from log where k='s'), 'прежняя версия секции осталась в журнале');
+select pg_temp.fails_or_raise($$select save_doc('devices','d1','update','{"secs":{}}')$$, 'историю секций нельзя обойти');
 select pg_temp.fails_or_raise($$select set_member('x@y.z','owner')$$, 'редактор не раздаёт доступ');
 select pg_temp.fails_or_raise($$select import_docs('[]')$$, 'редактор не загружает копию');
 select pg_temp.fails_or_raise($$select save_doc('devices','d1','delete',null)$$, 'устройство нельзя удалить');
@@ -38,6 +42,7 @@ select pg_temp.fails_or_raise($$insert into members values('x@y.z','owner')$$, '
 select pg_temp.login('view@test.dev');
 select pg_temp.yes((select count(*)=1 from docs), 'читатель видит данные');
 select pg_temp.fails_or_raise($$select save_doc('devices','d1','update','{"name":"X"}')$$, 'читатель не правит');
+select pg_temp.fails_or_raise($$select save_section('d1','data','Д','[]',null,'x')$$, 'читатель не правит секции');
 select pg_temp.login('stranger@test.dev');
 select pg_temp.yes((select (select count(*) from docs)+(select count(*) from log)+(select count(*) from members)=0), 'посторонний не видит ничего');
 select pg_temp.fails_or_raise($$select save_doc('qa','q1','set','{}')$$, 'посторонний не правит');

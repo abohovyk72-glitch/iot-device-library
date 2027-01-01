@@ -64,7 +64,7 @@ declare
   me text := public.my_email();
   r text := public.my_role();
   cur jsonb; patch jsonb := coalesce(p_data, '{}'::jsonb); nxt jsonb;
-  fkey text; was jsonb; became jsonb; kind text;
+  was jsonb; became jsonb; kind text;
 begin
   if r is null or r not in ('edit', 'owner') then
     raise exception 'no right to edit' using errcode = '42501';
@@ -80,36 +80,63 @@ begin
     was := cur;
   elsif p_op = 'set' then
     if cur is not null then raise exception 'already exists' using errcode = '23505'; end if;
+    patch := patch - 'secs';
     if p_col <> 'devices' then patch := patch || jsonb_build_object('by', me, 'at', now()); end if;
     insert into public.docs (col, id, data) values (p_col, p_id, patch);
     became := patch;
   else
     if cur is null then raise exception 'not found' using errcode = 'P0002'; end if;
-    if p_col = 'devices' and patch ? 'f' then
-      -- поле паспорта: ровно одно за раз, остальные не трогаем
-      if (select count(*) from jsonb_object_keys(patch -> 'f')) <> 1 or (select count(*) from jsonb_object_keys(patch)) <> 1 then
-        raise exception 'one passport field at a time';
-      end if;
-      select e.key, e.value || jsonb_build_object('by', me, 'at', now()) into fkey, became from jsonb_each(patch -> 'f') e;
-      was := cur -> 'f' -> fkey;
-      nxt := cur || jsonb_build_object('f', coalesce(cur -> 'f', '{}'::jsonb) || jsonb_build_object(fkey, became));
-    else
-      patch := patch - 'by' - 'at';
-      if p_col = 'qa' then patch := patch || jsonb_build_object('by', me, 'at', now()); end if;
-      select jsonb_object_agg(x, cur -> x) into was from jsonb_object_keys(patch) x;
-      became := patch;
-      nxt := cur || patch;
+    if p_col = 'devices' and (patch ? 'f' or patch ? 'secs') then
+      raise exception 'passport text is saved by save_section, reload the page';
     end if;
+    patch := patch - 'by' - 'at';
+    if p_col = 'qa' then patch := patch || jsonb_build_object('by', me, 'at', now()); end if;
+    select jsonb_object_agg(x, cur -> x) into was from jsonb_object_keys(patch) x;
+    became := patch;
+    nxt := cur || patch;
     update public.docs set data = nxt, updated_at = now() where col = p_col and id = p_id;
   end if;
 
   if p_ev is null then return; end if;
-  kind := case when fkey is not null then 'f' when p_col = 'tasks' and p_op = 'delete' then 'td'
+  kind := case when p_col = 'tasks' and p_op = 'delete' then 'td'
     when p_col = 'tasks' then 't' when p_col = 'qa' then 'q' else 'd' end;
   insert into public.log (by, dev, k, key, txt, b, a) values (me,
     case when p_col = 'devices' then p_id else coalesce(nxt, became, was) ->> 'dev' end,
-    kind, coalesce(fkey, p_id), left(coalesce(p_ev ->> 'txt', 'Правка'), 500), was, became);
+    kind, p_id, left(coalesce(p_ev ->> 'txt', 'Правка'), 500), was, became);
 end $$;
+
+-- Текст одной секции паспорта целиком. В журнал попадает полная новая версия, из них складывается история.
+-- p_base: время версии, которую человек открыл. Если секцию успели изменить, правка не проходит (код LB409).
+create or replace function public.save_section(p_dev text, p_sec text, p_title text, p_blocks jsonb, p_base text, p_txt text)
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+  me text := public.my_email();
+  r text := public.my_role();
+  cur jsonb; was jsonb; became jsonb; bl jsonb;
+begin
+  if r is null or r not in ('edit', 'owner') then
+    raise exception 'no right to edit' using errcode = '42501';
+  end if;
+  if p_sec is null or p_sec !~ '^[a-z0-9-]{1,40}$' then raise exception 'bad section'; end if;
+  if jsonb_typeof(p_blocks) is distinct from 'array' then raise exception 'bad blocks'; end if;
+  if jsonb_array_length(p_blocks) > 100 then raise exception 'too many blocks'; end if;
+  select data into cur from public.docs where col = 'devices' and id = p_dev for update;
+  if cur is null then raise exception 'not found' using errcode = 'P0002'; end if;
+  was := cur -> 'secs' -> p_sec;
+  if coalesce(was ->> 'at', '') <> coalesce(p_base, '') then
+    raise exception 'section changed' using errcode = 'LB409', detail = was ->> 'by';
+  end if;
+  select coalesce(jsonb_agg(jsonb_build_object('k', x ->> 'k', 'h', coalesce(x ->> 'h', ''), 'v', coalesce(x ->> 'v', ''),
+    'c', coalesce(x ->> 'c', ''), 's', coalesce(x ->> 's', '')) order by n), '[]'::jsonb)
+    into bl from jsonb_array_elements(p_blocks) with ordinality t(x, n);
+  became := jsonb_build_object('t', left(coalesce(p_title, ''), 200), 'b', bl, 'by', me, 'at', clock_timestamp());
+  update public.docs set updated_at = now(),
+    data = cur || jsonb_build_object('secs', coalesce(cur -> 'secs', '{}'::jsonb) || jsonb_build_object(p_sec, became))
+    where col = 'devices' and id = p_dev;
+  insert into public.log (by, dev, k, key, txt, a)
+    values (me, p_dev, 's', p_sec, left(coalesce(p_txt, 'Правка секции'), 500), became);
+end $$;
+create index if not exists log_section on public.log (dev, key, id desc) where k = 's';
 
 -- Приглашения. p_role = null убирает доступ.
 create or replace function public.set_member(p_email text, p_role text)
@@ -150,8 +177,10 @@ begin
 end $$;
 
 revoke all on function public.my_email(), public.my_role(), public.save_doc(text, text, text, jsonb, jsonb),
+  public.save_section(text, text, text, jsonb, text, text),
   public.set_member(text, text), public.import_docs(jsonb) from public, anon;
 grant execute on function public.my_email(), public.my_role(), public.save_doc(text, text, text, jsonb, jsonb),
+  public.save_section(text, text, text, jsonb, text, text),
   public.set_member(text, text), public.import_docs(jsonb) to authenticated;
 
 -- Правки коллег видны сразу, без обновления страницы.
